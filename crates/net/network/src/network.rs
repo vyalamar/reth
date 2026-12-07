@@ -80,6 +80,7 @@ impl<N: NetworkPrimitives> NetworkHandle<N> {
             initial_sync_done: Arc::new(AtomicBool::new(false)),
             chain_id,
             cell_custody: CellCustody::default(),
+            to_eth_request_handler: Mutex::default(),
             tx_gossip_disabled,
             discv4,
             discv5,
@@ -96,6 +97,20 @@ impl<N: NetworkPrimitives> NetworkHandle<N> {
 
     fn manager(&self) -> &UnboundedSender<NetworkHandleMessage<N>> {
         &self.inner.to_manager_tx
+    }
+
+    /// Sets the bounded channel to the eth request handler.
+    pub(crate) fn set_eth_request_handler(&self, tx: mpsc::Sender<IncomingEthRequest<N>>) {
+        *self.inner.to_eth_request_handler.lock() = Some(tx);
+    }
+
+    /// Sends `request` to the eth request handler. Fails if its channel is full or closed; without
+    /// a handler, the request is dropped.
+    pub(crate) fn delegate_eth_request(
+        &self,
+        request: IncomingEthRequest<N>,
+    ) -> Result<(), mpsc::error::TrySendError<IncomingEthRequest<N>>> {
+        self.inner.to_eth_request_handler.lock().as_ref().map_or(Ok(()), |tx| tx.try_send(request))
     }
 
     /// Returns the mode of the network, either pow, or pos
@@ -551,6 +566,20 @@ struct NetworkInner<N: NetworkPrimitives = EthNetworkPrimitives> {
     chain_id: Arc<AtomicU64>,
     /// Shared blob cell custody bitmap.
     cell_custody: CellCustody,
+    /// Sender half to send events to the
+    /// [`EthRequestHandler`](crate::eth_requests::EthRequestHandler) task, if configured.
+    ///
+    /// The channel that originally receives and bundles all requests from all sessions is already
+    /// bounded. However, since handling an eth request is more I/O intensive than delegating
+    /// them from the bounded channel to the eth-request channel, it is possible that this
+    /// builds up if the node is flooded with requests.
+    ///
+    /// Even though nonmalicious requests are relatively cheap, it's possible to craft
+    /// body requests with bogus data up until the allowed max message size limit.
+    /// Thus, we use a bounded channel here to avoid unbounded build up if the node is flooded with
+    /// requests. This channel size is set at
+    /// [`ETH_REQUEST_CHANNEL_CAPACITY`](crate::builder::ETH_REQUEST_CHANNEL_CAPACITY)
+    to_eth_request_handler: Mutex<Option<mpsc::Sender<IncomingEthRequest<N>>>>,
     /// Whether to disable transaction gossip
     tx_gossip_disabled: bool,
     /// The instance of the discv4 service
@@ -665,6 +694,4 @@ pub(crate) enum NetworkHandleMessage<N: NetworkPrimitives = EthNetworkPrimitives
     ConnectPeer(PeerId, PeerKind, PeerAddr),
     /// Message to update the node's advertised block range information.
     InternalBlockRangeUpdate(BlockRangeUpdate),
-    /// Passes an incoming request on to the eth request handler.
-    DelegateEthRequest(IncomingEthRequest<N>),
 }

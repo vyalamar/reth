@@ -1433,9 +1433,13 @@ where
             }
             NetworkTransactionEvent::GetCells { peer_id, request, response } => {
                 let servable = self.servable_cells(peer_id, &request);
-                self.network.send_message(NetworkHandleMessage::DelegateEthRequest(
-                    IncomingEthRequest::GetCells { peer_id, request, servable, response },
-                ));
+                // Sent straight to the handler's bounded channel, which drops it when full.
+                let request = IncomingEthRequest::GetCells { peer_id, request, servable, response };
+                if let Err(mpsc::error::TrySendError::Full(_)) =
+                    self.network.delegate_eth_request(request)
+                {
+                    debug!(target: "net::tx", ?peer_id, "EthRequestHandler channel is full!");
+                }
             }
             NetworkTransactionEvent::GetTransactionsHandle(response) => {
                 let _ = response.send(Some(self.handle()));
@@ -3561,6 +3565,28 @@ mod tests {
             StrictEthAnnouncementFilter::default(),
         );
         assert!(manager.servable_cells(peer_id, &request).is_empty());
+    }
+
+    #[tokio::test]
+    async fn get_cells_go_straight_to_the_bounded_handler_channel() {
+        let (mut manager, mut network) = new_tx_manager().await;
+        let (tx, mut rx) = mpsc::channel(1);
+        network.set_eth_request_handler(tx);
+        let get_cells = || NetworkTransactionEvent::GetCells {
+            peer_id: PeerId::repeat_byte(1),
+            request: GetCells {
+                hashes: vec![B256::ZERO],
+                cell_mask: B128::from(1u128.to_le_bytes()).into(),
+            },
+            response: oneshot::channel().0,
+        };
+
+        manager.on_network_tx_event(get_cells());
+        manager.on_network_tx_event(get_cells());
+
+        // The second request finds the channel full and is dropped rather than queued.
+        assert!(matches!(rx.try_recv(), Ok(IncomingEthRequest::GetCells { .. })));
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]

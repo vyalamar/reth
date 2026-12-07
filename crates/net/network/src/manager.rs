@@ -122,20 +122,6 @@ pub struct NetworkManager<N: NetworkPrimitives = EthNetworkPrimitives> {
     /// Sender half to send events to the
     /// [`TransactionsManager`](crate::transactions::TransactionsManager) task, if configured.
     to_transactions_manager: Option<MemoryBoundedSender<NetworkTransactionEvent<N>>>,
-    /// Sender half to send events to the
-    /// [`EthRequestHandler`](crate::eth_requests::EthRequestHandler) task, if configured.
-    ///
-    /// The channel that originally receives and bundles all requests from all sessions is already
-    /// bounded. However, since handling an eth request is more I/O intensive than delegating
-    /// them from the bounded channel to the eth-request channel, it is possible that this
-    /// builds up if the node is flooded with requests.
-    ///
-    /// Even though nonmalicious requests are relatively cheap, it's possible to craft
-    /// body requests with bogus data up until the allowed max message size limit.
-    /// Thus, we use a bounded channel here to avoid unbounded build up if the node is flooded with
-    /// requests. This channel size is set at
-    /// [`ETH_REQUEST_CHANNEL_CAPACITY`](crate::builder::ETH_REQUEST_CHANNEL_CAPACITY)
-    to_eth_request_handler: Option<mpsc::Sender<IncomingEthRequest<N>>>,
     /// Tracks the number of active session (connected peers).
     ///
     /// This is updated via internal events and shared via `Arc` with the [`NetworkHandle`]
@@ -200,7 +186,7 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
     /// Sets the dedicated channel for events intended for the
     /// [`EthRequestHandler`](crate::eth_requests::EthRequestHandler).
     pub fn set_eth_request_handler(&mut self, tx: mpsc::Sender<IncomingEthRequest<N>>) {
-        self.to_eth_request_handler = Some(tx);
+        self.handle.set_eth_request_handler(tx);
     }
 
     /// Adds an additional protocol handler to the `RLPx` sub-protocol list.
@@ -384,7 +370,6 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
             block_import,
             event_sender,
             to_transactions_manager: None,
-            to_eth_request_handler: None,
             num_active_peers,
             metrics: Default::default(),
             disconnect_metrics: Default::default(),
@@ -534,13 +519,9 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
     /// Sends an event to the [`EthRequestManager`](crate::eth_requests::EthRequestHandler) if
     /// configured.
     fn delegate_eth_request(&self, event: IncomingEthRequest<N>) {
-        if let Some(ref reqs) = self.to_eth_request_handler {
-            let _ = reqs.try_send(event).map_err(|e| {
-                if let TrySendError::Full(_) = e {
-                    debug!(target:"net", "EthRequestHandler channel is full!");
-                    self.metrics.total_dropped_eth_requests_at_full_capacity.increment(1);
-                }
-            });
+        if let Err(TrySendError::Full(_)) = self.handle.delegate_eth_request(event) {
+            debug!(target:"net", "EthRequestHandler channel is full!");
+            self.metrics.total_dropped_eth_requests_at_full_capacity.increment(1);
         }
     }
 
@@ -844,7 +825,6 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
             NetworkHandleMessage::EthMessage { peer_id, message } => {
                 self.swarm.sessions_mut().send_message(&peer_id, message)
             }
-            NetworkHandleMessage::DelegateEthRequest(request) => self.delegate_eth_request(request),
         }
     }
 
