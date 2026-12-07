@@ -6,7 +6,10 @@
 
 use crate::utils::funded_transaction;
 use alloy_consensus::{constants::EIP4844_TX_TYPE_ID, Header};
-use alloy_eips::{eip2718::Encodable2718, eip7594::BlobTransactionSidecarVariant};
+use alloy_eips::{
+    eip2718::Encodable2718, eip4844::env_settings::EnvKzgSettings,
+    eip7594::BlobTransactionSidecarVariant,
+};
 use alloy_primitives::{B128, B256, U256};
 use futures::{SinkExt, StreamExt};
 use reth_chainspec::MAINNET;
@@ -28,7 +31,8 @@ use reth_network_p2p::error::RequestError;
 use reth_network_peers::pk2id;
 use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
 use reth_transaction_pool::{
-    test_utils::blob_tx_without_blobs, EthPoolTransaction, PoolTransaction, TransactionPool,
+    test_utils::blob_tx_without_blobs, EthPoolTransaction, EthPooledTransaction, PoolTransaction,
+    TransactionOrigin, TransactionPool,
 };
 use std::time::Duration;
 use test_case::test_case;
@@ -83,6 +87,7 @@ async fn test_eth72_blob_announcements_and_elided_pooled_response(eth_version: E
         Testnet::from_configs([PeerConfig::new(provider.clone()).with_protocols([eth_version])])
             .await
             .with_eth_pool_config(tx_manager_config)
+            .with_request_handlers()
             .spawn();
     let [node] = net.peers_array();
     let node_id = *node.peer_id();
@@ -163,6 +168,7 @@ async fn test_eth72_blob_announcements_and_elided_pooled_response(eth_version: E
         message => panic!("unexpected message {message:?}"),
     };
     assert_eq!(cell_request.message.hashes, vec![blob_tx_hash]);
+    let cell_mask = cell_request.message.cell_mask.clone();
     // Without custody columns the node fetches the 64 cells needed to rebuild the blob.
     let mask = cell_request.message.cell_mask(0).unwrap();
     assert_eq!(mask.count(), 64);
@@ -190,6 +196,31 @@ async fn test_eth72_blob_announcements_and_elided_pooled_response(eth_version: E
     assert_eq!(reputation, baseline_reputation);
     // the session survives serving the blob-elided response
     assert_eq!(node.network().num_connected_peers(), 1);
+
+    // 5) raw peer -> node: cells are served for the fetched transaction, not for a private one
+    let (private, private_cells) = blob_tx_without_blobs(2);
+    let private_hash = *private.hash();
+    provider.add_account(private.sender(), ExtendedAccount::new(0, U256::from(10u128.pow(19))));
+    let sidecar = private_cells.recover(EnvKzgSettings::Default.get()).unwrap();
+    let private = private
+        .try_into_pooled_eip4844(BlobTransactionSidecarVariant::Eip7594(sidecar).into())
+        .unwrap();
+    node_pool
+        .add_transaction(TransactionOrigin::Private, EthPooledTransaction::from_pooled(private))
+        .await
+        .unwrap();
+
+    let request = GetCells { hashes: vec![blob_tx_hash, private_hash], cell_mask };
+    eth_stream
+        .send(EthMessage::GetCells(RequestPair { request_id: 9, message: request }))
+        .await
+        .unwrap();
+    let EthMessage::Cells(response) = next_message(&mut eth_stream).await else {
+        panic!("expected cells")
+    };
+    assert_eq!(response.request_id, 9);
+    assert_eq!(response.message.hashes, vec![blob_tx_hash]);
+    assert_eq!(response.message.cells, vec![cells.matching_cells(mask).unwrap()]);
 }
 
 #[test_case(EthVersion::Eth72, false; "eth72_shared")]

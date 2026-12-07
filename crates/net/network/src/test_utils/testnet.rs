@@ -382,7 +382,11 @@ where
     {
         let (tx, rx) = channel(ETH_REQUEST_CHANNEL_CAPACITY);
         self.network.set_eth_request_handler(tx);
-        let request_handler = EthRequestHandler::new(self.client.clone(), rx);
+        let mut request_handler = EthRequestHandler::new(self.client.clone(), rx);
+        // Like a node, serve cells from the pool's blob store.
+        if let Some(pool) = &self.pool {
+            request_handler = request_handler.with_blob_store(pool.blob_store());
+        }
         self.request_handler = Some(request_handler);
     }
 
