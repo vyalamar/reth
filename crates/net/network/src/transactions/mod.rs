@@ -1225,8 +1225,19 @@ where
             let Some(peer) = self.peers.get_mut(&peer_id) &&
             self.policies.propagation_policy().can_propagate(peer)
         {
-            // The handler serves no more hashes than this.
-            let hashes = request.hashes.iter().take(MAX_CELLS_SERVE).copied().collect();
+            // Like the handler, skip entries that select no cells, so they need no pool lookup.
+            let mut seen = B256Set::default();
+            let hashes = request
+                .hashes
+                .iter()
+                .take(MAX_CELLS_SERVE)
+                .enumerate()
+                .filter(|&(index, hash)| {
+                    request.cell_mask(index).is_some_and(|mask| mask.count() > 0) &&
+                        seen.insert(*hash)
+                })
+                .map(|(_, hash)| *hash)
+                .collect();
             return self
                 .pool
                 .get_all(hashes)
@@ -3559,6 +3570,9 @@ mod tests {
             manager.servable_cells(peer_id, &request),
             B256Set::from_iter([*external.get_hash()])
         );
+        // Entries that select no cells are skipped before the pool lookup.
+        let empty = GetCells { hashes: request.hashes.clone(), cell_mask: B128::ZERO.into() };
+        assert!(manager.servable_cells(peer_id, &empty).is_empty());
 
         manager.policies = NetworkPolicies::new(
             TransactionPropagationKind::None,
