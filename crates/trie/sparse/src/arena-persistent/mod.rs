@@ -1870,7 +1870,7 @@ mod tests {
         assert_eq!(leaf_value(&original, EDITED_KEY), &[1; 40]);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn pruning_partially_revealed_upper_arena_preserves_storage_after_sweeping() {
         let lone = key_with_prefix(0x55, 0x33);
         let mut storage = BTreeMap::new();
