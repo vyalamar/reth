@@ -44,7 +44,9 @@ use crate::{
         DEFAULT_BUDGET_TRY_DRAIN_PENDING_POOL_IMPORTS, DEFAULT_BUDGET_TRY_DRAIN_STREAM,
     },
     cache::{LruCache, LruMap},
-    duration_metered_exec, metered_poll_nested_stream_with_budget,
+    duration_metered_exec,
+    eth_requests::{IncomingEthRequest, MAX_CELLS_SERVE},
+    metered_poll_nested_stream_with_budget,
     metrics::{AnnouncedTxTypesMetrics, TransactionsManagerMetrics},
     network::NetworkHandleMessage,
     transactions::config::{StrictEthAnnouncementFilter, TransactionPropagationKind},
@@ -1216,6 +1218,26 @@ where
         }
     }
 
+    // Returns the requested hashes whose cells `peer_id` may get, applying the same checks as
+    // `Self::on_get_pooled_transactions`.
+    fn servable_cells(&mut self, peer_id: PeerId, request: &GetCells) -> B256Set {
+        if !self.network.tx_gossip_disabled() &&
+            let Some(peer) = self.peers.get_mut(&peer_id) &&
+            self.policies.propagation_policy().can_propagate(peer)
+        {
+            // The handler serves no more hashes than this.
+            let hashes = request.hashes.iter().take(MAX_CELLS_SERVE).copied().collect();
+            return self
+                .pool
+                .get_all(hashes)
+                .into_iter()
+                .filter(|tx| tx.propagate)
+                .map(|tx| *tx.hash())
+                .collect()
+        }
+        B256Set::default()
+    }
+
     /// Handles a command received from a detached [`TransactionsHandle`]
     fn on_command(&mut self, cmd: TransactionsCommand<N>) {
         match cmd {
@@ -1408,6 +1430,12 @@ where
             }
             NetworkTransactionEvent::GetPooledTransactions { peer_id, request, response } => {
                 self.on_get_pooled_transactions(peer_id, request, response)
+            }
+            NetworkTransactionEvent::GetCells { peer_id, request, response } => {
+                let servable = self.servable_cells(peer_id, &request);
+                self.network.send_message(NetworkHandleMessage::DelegateEthRequest(
+                    IncomingEthRequest::GetCells { peer_id, request, servable, response },
+                ));
             }
             NetworkTransactionEvent::GetTransactionsHandle(response) => {
                 let _ = response.send(Some(self.handle()));
@@ -2546,6 +2574,15 @@ pub enum NetworkTransactionEvent<N: NetworkPrimitives = EthNetworkPrimitives> {
         /// The sender for responding to the request with a result of `PooledTransactions`.
         response: oneshot::Sender<RequestResult<PooledTransactions<N::PooledTransaction>>>,
     },
+    /// Represents the event of receiving a `GetCells` request from a peer.
+    GetCells {
+        /// The ID of the peer from which the request was received.
+        peer_id: PeerId,
+        /// The received `GetCells` request.
+        request: GetCells,
+        /// The sender for responding to the request with a result of `Cells`.
+        response: oneshot::Sender<RequestResult<Cells>>,
+    },
     /// Represents the event of receiving a `GetTransactionsHandle` request.
     GetTransactionsHandle(oneshot::Sender<Option<TransactionsHandle<N>>>),
 }
@@ -2619,6 +2656,9 @@ impl<N: NetworkPrimitives> InMemorySize for NetworkTransactionEvent<N> {
                 core::mem::size_of_val(peer_id) +
                     request.0.len() * core::mem::size_of::<TxHash>() +
                     core::mem::size_of_val(response)
+            }
+            Self::GetCells { peer_id, request, response } => {
+                core::mem::size_of_val(peer_id) + request.size() + core::mem::size_of_val(response)
             }
             Self::GetTransactionsHandle(_) => 0,
         }
@@ -3492,6 +3532,61 @@ mod tests {
         let PooledTransactions(served) = receive.await.unwrap().unwrap();
         let served = served.iter().map(|tx| *tx.tx_hash()).collect::<Vec<_>>();
         assert_eq!(served, hashes[..SOFT_LIMIT_COUNT_HASHES_IN_GET_POOLED_TRANSACTIONS_REQUEST]);
+    }
+
+    #[tokio::test]
+    async fn servable_cells_skip_withheld_transactions() {
+        let (mut manager, _network) = new_tx_manager().await;
+        let peer_id = PeerId::repeat_byte(1);
+        let (peer, _rx) = new_mock_session(peer_id, EthVersion::Eth72);
+        manager.peers.insert(peer_id, peer);
+        let [external, private] = [MockTransaction::eip4844(), MockTransaction::eip4844()];
+        for (origin, tx) in
+            [(TransactionOrigin::External, &external), (TransactionOrigin::Private, &private)]
+        {
+            manager.pool.add_transaction(origin, tx.clone()).await.unwrap();
+        }
+        let request = GetCells {
+            hashes: vec![*external.get_hash(), *private.get_hash(), B256::ZERO],
+            cell_mask: B128::from(1u128.to_le_bytes()).into(),
+        };
+
+        assert_eq!(
+            manager.servable_cells(peer_id, &request),
+            B256Set::from_iter([*external.get_hash()])
+        );
+
+        manager.policies = NetworkPolicies::new(
+            TransactionPropagationKind::None,
+            StrictEthAnnouncementFilter::default(),
+        );
+        assert!(manager.servable_cells(peer_id, &request).is_empty());
+    }
+
+    #[tokio::test]
+    async fn servable_cells_empty_with_gossip_disabled() {
+        let config = NetworkConfigBuilder::eth(SecretKey::new(&mut rand::rng()), Runtime::test())
+            .listener_port(0)
+            .disable_discovery()
+            .disable_tx_gossip(true)
+            .build(NoopProvider::default());
+        let (_handle, _network, mut manager, _) = NetworkManager::new(config)
+            .await
+            .unwrap()
+            .into_builder()
+            .transactions(testing_pool(), Default::default())
+            .split_with_handle();
+        let peer_id = PeerId::repeat_byte(1);
+        let (peer, _rx) = new_mock_session(peer_id, EthVersion::Eth72);
+        manager.peers.insert(peer_id, peer);
+        let tx = MockTransaction::eip4844();
+        manager.pool.add_transaction(TransactionOrigin::External, tx.clone()).await.unwrap();
+        let request = GetCells {
+            hashes: vec![*tx.get_hash()],
+            cell_mask: B128::from(1u128.to_le_bytes()).into(),
+        };
+
+        assert!(manager.servable_cells(peer_id, &request).is_empty());
     }
 
     // Ensure that when the remote peer only returns part of the requested transactions, the

@@ -596,8 +596,14 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
                     response,
                 })
             }
-            PeerRequest::GetCells { request, response } => self
-                .delegate_eth_request(IncomingEthRequest::GetCells { peer_id, request, response }),
+            // The transactions manager checks which cells the peer may get before serving them.
+            PeerRequest::GetCells { request, response } => {
+                self.notify_tx_manager(NetworkTransactionEvent::GetCells {
+                    peer_id,
+                    request,
+                    response,
+                })
+            }
             PeerRequest::GetPooledTransactions { request, response } => {
                 self.notify_tx_manager(NetworkTransactionEvent::GetPooledTransactions {
                     peer_id,
@@ -838,6 +844,7 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
             NetworkHandleMessage::EthMessage { peer_id, message } => {
                 self.swarm.sessions_mut().send_message(&peer_id, message)
             }
+            NetworkHandleMessage::DelegateEthRequest(request) => self.delegate_eth_request(request),
         }
     }
 

@@ -105,6 +105,7 @@ async fn main() -> eyre::Result<()> {
                         println!("Received incoming tx hashes broadcast: {peer_id:?}, {msg:?}");
                     }
                     NetworkTransactionEvent::GetPooledTransactions { .. } => {}
+                    NetworkTransactionEvent::GetCells { .. } => {}
                     NetworkTransactionEvent::GetTransactionsHandle(_) => {}
                 }
             }

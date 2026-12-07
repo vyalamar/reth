@@ -448,8 +448,8 @@ where
 
     fn on_cells_request(
         &self,
-        _peer_id: PeerId,
         request: GetCells,
+        servable: &B256Set,
         response: oneshot::Sender<RequestResult<Cells>>,
     ) {
         // Incoming requests can also be supplied directly, bypassing the wire decoder.
@@ -477,7 +477,10 @@ where
             // Indexed tables were validated before any blob-store lookup or cell allocation.
             let Some(cell_mask) = shared_mask.or_else(|| request.cell_mask(index)) else { break };
             // An empty mask selects no cells, and a repeated hash adds nothing to the response.
-            if cell_mask.count() == 0 || (shared_mask.is_some() && !seen.insert(hash)) {
+            if cell_mask.count() == 0 ||
+                !servable.contains(&hash) ||
+                (shared_mask.is_some() && !seen.insert(hash))
+            {
                 continue
             }
             let Some(cells) = self.blob_store.get_cells(hash, cell_mask).unwrap_or_default() else {
@@ -722,8 +725,8 @@ where
                     IncomingEthRequest::GetBlockAccessLists { peer_id, request, response } => {
                         this.on_block_access_lists_request(peer_id, request, response)
                     }
-                    IncomingEthRequest::GetCells { peer_id, request, response } => {
-                        this.on_cells_request(peer_id, request, response)
+                    IncomingEthRequest::GetCells { request, servable, response, .. } => {
+                        this.on_cells_request(request, &servable, response)
                     }
                     IncomingEthRequest::GetSnap { peer_id, request, response } => {
                         this.on_snap_request(peer_id, request, response)
@@ -1155,6 +1158,8 @@ pub enum IncomingEthRequest<N: NetworkPrimitives = EthNetworkPrimitives> {
         peer_id: PeerId,
         /// The requested block hashes.
         request: GetCells,
+        /// Hashes whose cells the peer may get, as checked by the transactions manager.
+        servable: B256Set,
         /// The channel sender for the response containing cells.
         response: oneshot::Sender<RequestResult<Cells>>,
     },
@@ -1317,6 +1322,16 @@ mod tests {
         }
     }
 
+    // Serves `request` as if the transactions manager allowed every requested hash.
+    fn serve_all_cells(
+        handler: &EthRequestHandler<NoopProvider>,
+        request: GetCells,
+        response: oneshot::Sender<RequestResult<Cells>>,
+    ) {
+        let servable = request.hashes.iter().copied().collect();
+        handler.on_cells_request(request, &servable, response);
+    }
+
     #[tokio::test]
     async fn get_cells_request_limits_blob_store_lookups() {
         let (_incoming_tx, incoming_rx) = mpsc::channel(1);
@@ -1333,7 +1348,7 @@ mod tests {
             cell_mask: B128::from(1u128.to_le_bytes()).into(),
         };
 
-        handler.on_cells_request(PeerId::default(), request, response);
+        serve_all_cells(&handler, request, response);
 
         let cells = rx.await.unwrap().unwrap();
         assert!(cells.hashes.is_empty());
@@ -1357,7 +1372,7 @@ mod tests {
         let request =
             GetCells { hashes: vec![B256::ZERO; MAX_CELLS_SERVE], cell_mask: mask.into() };
 
-        handler.on_cells_request(PeerId::default(), request, response);
+        serve_all_cells(&handler, request, response);
 
         let cells = rx.await.unwrap().unwrap();
         assert_eq!(cells.hashes, vec![B256::ZERO; lookups]);
@@ -1386,7 +1401,7 @@ mod tests {
         let (response, rx) = oneshot::channel();
         let request = GetCells { hashes, cell_mask: mask.into() };
 
-        handler.on_cells_request(PeerId::default(), request, response);
+        serve_all_cells(&handler, request, response);
 
         let cells = rx.await.unwrap().unwrap();
         assert_eq!(cells.hashes.len(), MAX_CELL_BLOBS_SERVE / 2);
@@ -1416,7 +1431,7 @@ mod tests {
         let request = GetCells::decode(&mut encoded.as_slice()).unwrap();
         let (response, rx) = oneshot::channel();
 
-        handler.on_cells_request(PeerId::default(), request, response);
+        serve_all_cells(&handler, request, response);
 
         let cells = rx.await.unwrap().unwrap();
         assert_eq!(cells.hashes, vec![B256::ZERO]);
@@ -1447,7 +1462,7 @@ mod tests {
         let handler = EthRequestHandler::<NoopProvider>::new(NoopProvider::default(), incoming_rx)
             .with_blob_store(Box::new(blob_store));
         let (response, rx) = oneshot::channel();
-        handler.on_cells_request(PeerId::default(), request.clone(), response);
+        serve_all_cells(&handler, request.clone(), response);
         let cells = rx.await.unwrap().unwrap();
         assert_eq!(cells.hashes, hashes[1..]);
         assert_eq!(
@@ -1470,7 +1485,7 @@ mod tests {
             vec![B128::ZERO, B128::repeat_byte(1)],
         )
         .unwrap();
-        handler.on_cells_request(PeerId::default(), request.clone(), response);
+        serve_all_cells(&handler, request.clone(), response);
         let cells = rx.await.unwrap().unwrap();
         assert_eq!(
             cells,
@@ -1497,7 +1512,7 @@ mod tests {
             hashes: vec![B256::ZERO],
             cell_mask: CellMasks::Indexed { masks: vec![B128::ZERO], mask_ids: vec![id].into() },
         };
-        handler.on_cells_request(PeerId::default(), request, response);
+        serve_all_cells(&handler, request, response);
         assert_eq!(rx.await.unwrap(), Err(RequestError::InvalidRequest));
         assert_eq!(calls.load(Ordering::Relaxed), 0);
     }
@@ -1533,9 +1548,32 @@ mod tests {
                 mask.into()
             },
         };
-        handler.on_cells_request(PeerId::default(), request, response);
+        serve_all_cells(&handler, request, response);
         let cells = rx.await.unwrap().unwrap();
         assert_eq!(cells.hashes, vec![hashes[0]]);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn get_cells_request_skips_hashes_not_servable() {
+        let (_incoming_tx, incoming_rx) = mpsc::channel(1);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let blob_store = CountingBlobStore {
+            get_cells_calls: Arc::clone(&calls),
+            expected_cell_mask: Some(BlobCellMask::from_bits(1)),
+            ..Default::default()
+        };
+        let handler = EthRequestHandler::<NoopProvider>::new(NoopProvider::default(), incoming_rx)
+            .with_blob_store(Box::new(blob_store));
+        let (response, rx) = oneshot::channel();
+        let hashes = vec![B256::ZERO, B256::repeat_byte(1)];
+        let request =
+            GetCells { hashes: hashes.clone(), cell_mask: B128::from(1u128.to_le_bytes()).into() };
+
+        handler.on_cells_request(request, &B256Set::from_iter([hashes[1]]), response);
+
+        let cells = rx.await.unwrap().unwrap();
+        assert_eq!(cells.hashes, vec![hashes[1]]);
         assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 

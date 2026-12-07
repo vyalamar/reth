@@ -1,6 +1,7 @@
 use crate::{
-    config::NetworkMode, message::PeerMessage, protocol::RlpxSubProtocol,
-    swarm::NetworkConnectionState, transactions::TransactionsHandle, FetchClient,
+    config::NetworkMode, eth_requests::IncomingEthRequest, message::PeerMessage,
+    protocol::RlpxSubProtocol, swarm::NetworkConnectionState, transactions::TransactionsHandle,
+    FetchClient,
 };
 use alloy_primitives::B256;
 use enr::Enr;
@@ -664,4 +665,6 @@ pub(crate) enum NetworkHandleMessage<N: NetworkPrimitives = EthNetworkPrimitives
     ConnectPeer(PeerId, PeerKind, PeerAddr),
     /// Message to update the node's advertised block range information.
     InternalBlockRangeUpdate(BlockRangeUpdate),
+    /// Passes an incoming request on to the eth request handler.
+    DelegateEthRequest(IncomingEthRequest<N>),
 }
